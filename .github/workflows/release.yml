@@ -644,7 +644,7 @@ jobs:
   # macos-only: the macOS builds that succeeded go into the release (one that failed is built again next time), and
   # its SHA256SUMS is written again from every file's .sha256.
   add-macos:
-    name: Add the macOS builds to ${{ needs.config.outputs.tag }}
+    name: Add the macOS builds to the release
     needs: [config, build]
     if: ${{ !cancelled() && inputs.macos-only && needs.config.outputs.targets != '[]' }}
     runs-on: ubuntu-24.04
