@@ -63,6 +63,9 @@ manifest = "packaging/flatpak/io.github.Owner.Example.yml"   # the file name is 
 metainfo = "packaging/flatpak/io.github.Owner.Example.metainfo.xml"  # must have a <release> per version tag
 check = "true"                         # run inside the installed bundle as a further check
 
+[release]                              # optional
+macos = "nightly"                      # leave macOS out of the tag's release and add it later (default "with-release")
+
 [packages]
 templates = "packaging"                # where render-packages.py looks for *.in templates
 
@@ -122,6 +125,37 @@ jobs:
 `packages: read`; `fuzz.yml` only `contents: read`, and a weekly `schedule` in the caller for the longer runs. [Cyberdog's workflows](https://github.com/ChenezDigital/cyberdog/tree/main/.github/workflows) are a
 complete set, with a Scorecard workflow of its own (Scorecard cannot publish from a shared workflow). A different
 config file name goes in `with: { config: path/to/file.toml }`.
+
+With `[release] macos = "nightly"` the tag's release has Linux, Windows and the Flatpak, and a scheduled workflow adds
+macOS to it later, when the macOS runners are free (the slowest, and arm64 ones are often unavailable). It calls
+`release.yml` with `macos-only`, which builds only the macOS targets the latest release lacks, checks and attests them
+as a release does, adds them and writes its `SHA256SUMS` again. A build that fails or is cancelled is tried again on
+the next run; a run with nothing to add ends at once:
+
+```yaml
+# .github/workflows/macos.yml
+name: macOS builds
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      tag: { description: "Release tag (default: the latest release)", type: string }
+permissions: {}
+jobs:
+  macos:
+    uses: ChenezDigital/build-tools/.github/workflows/release.yml@v1
+    with:
+      macos-only: true
+      tag: ${{ inputs.tag }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+```
+
+Until then, macOS users of the install script or the updater find no file for that version. Render the packages
+(`render-packages.py`, which needs the macOS checksums for Homebrew) once the macOS builds are in.
 
 `@v1` follows the latest compatible version of this repository; a commit SHA pins one exactly.
 

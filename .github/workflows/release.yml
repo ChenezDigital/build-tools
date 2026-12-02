@@ -20,6 +20,25 @@
 #         contents: write
 #         id-token: write
 #         attestations: write
+#
+# With [release] macos = "nightly" in build-tools.toml, the tag's release leaves out macOS (whose runners are the
+# slowest, and arm64 ones are often unavailable), and a scheduled workflow of the app adds it later: it calls this one
+# with macos-only, which builds the macOS targets the latest release (or the tag given) lacks, checks and attests them
+# as above, adds them to that release and writes its SHA256SUMS again. A target that fails is built again next time.
+#
+#   on:
+#     schedule:
+#       - cron: "17 2 * * *"
+#     workflow_dispatch:
+#       inputs:
+#         tag: { description: "Release tag (default: the latest release)", type: string }
+#   jobs:
+#     macos:
+#       uses: ChenezDigital/build-tools/.github/workflows/release.yml@v1
+#       with:
+#         macos-only: true
+#         tag: ${{ inputs.tag }}
+#       permissions: { contents: write, id-token: write, attestations: write }
 name: Release
 
 on:
@@ -29,6 +48,14 @@ on:
         description: The app's build-tools.toml
         type: string
         default: build-tools.toml
+      macos-only:
+        description: Add the macOS builds a published release lacks, instead of making a release
+        type: boolean
+        default: false
+      tag:
+        description: With macos-only, the release's tag (default the latest release)
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -58,6 +85,8 @@ jobs:
       publisher: ${{ steps.read.outputs.publisher }}
       flatpak-manifest: ${{ steps.read.outputs.flatpak-manifest }}
       flatpak-check: ${{ steps.read.outputs.flatpak-check }}
+      tag: ${{ steps.read.outputs.tag }}
+      targets: ${{ steps.read.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,8 +95,13 @@ jobs:
         shell: python
         env:
           CONFIG: ${{ inputs.config }}
+          MACOS_ONLY: ${{ inputs.macos-only }}
+          TAG_INPUT: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          import os, tomllib
+          import json, os, subprocess, tomllib
           with open(os.environ["CONFIG"], "rb") as f:
               c = tomllib.load(f)
           app, icons, windows, flatpak = c["app"], c.get("icons", {}), c.get("windows", {}), c.get("flatpak", {})
@@ -78,7 +112,39 @@ jobs:
               pairs.append((icons["svg"], f"{bin_name}.svg"))
           packages = ("pkg-config clang libclang-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev "
                       "libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libgbm-dev libegl-dev")
+          # glibc, not musl: a GUI app loads the system's display libraries at run time.
+          other = [
+              {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-24.04"},
+              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm"},
+              {"target": "x86_64-pc-windows-msvc", "os": "windows-2025"},
+              {"target": "aarch64-pc-windows-msvc", "os": "windows-11-arm"},
+          ]
+          macos = [
+              {"target": "x86_64-apple-darwin", "os": "macos-15-intel"},
+              {"target": "aarch64-apple-darwin", "os": "macos-26"},
+          ]
+          when = c.get("release", {}).get("macos", "with-release")
+          if when not in ("with-release", "nightly"):
+              raise SystemExit(f'[release] macos must be "with-release" or "nightly", not {when!r}')
+          if os.environ["MACOS_ONLY"] == "true":
+              # The release to complete, and the macOS archives it does not have yet.
+              # (gh release view with no tag: the latest release.)
+              view = subprocess.run(["gh", "release", "view", *([os.environ["TAG_INPUT"]] if os.environ["TAG_INPUT"] else []),
+                                     "--json", "tagName,assets"], capture_output=True, text=True)
+              if view.returncode != 0:
+                  print(f"no release to add macOS builds to: {view.stderr.strip()}")
+                  tag, targets = "", []
+              else:
+                  release = json.loads(view.stdout)
+                  tag, have = release["tagName"], {a["name"] for a in release["assets"]}
+                  targets = [m for m in macos if f"{bin_name}-{m['target']}.tar.gz" not in have]
+                  print(f"{tag}: " + (f"building {', '.join(m['target'] for m in targets)}" if targets else "has every macOS build"))
+          else:
+              tag = os.environ["REF_NAME"]
+              targets = other + (macos if when == "with-release" else [])
           out = {
+              "tag": tag,
+              "targets": json.dumps(targets),
               "name": app["name"],
               "bin": bin_name,
               "description": app["description"],
@@ -101,6 +167,7 @@ jobs:
                   print(f"{key}={value}", file=f)
                   print(f"{key}: {value}")
       - name: Tag must match Cargo.toml, the changelog and the metainfo
+        if: ${{ !inputs.macos-only }}
         env:
           TAG: ${{ github.ref_name }}
           CHANGELOG: ${{ steps.read.outputs.changelog }}
@@ -124,6 +191,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: config
+    if: needs.config.outputs.targets != '[]'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -132,14 +200,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # glibc, not musl: a GUI app loads the system's display libraries at run time.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
-          - { target: x86_64-apple-darwin, os: macos-15-intel }
-          - { target: aarch64-apple-darwin, os: macos-26 }
-          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
-          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+        # The targets the config job chose: all six, all but macOS, or the macOS ones a release lacks.
+        include: ${{ fromJSON(needs.config.outputs.targets) }}
     env:
       TARGET: ${{ matrix.target }}
       NAME: ${{ needs.config.outputs.name }}
@@ -151,6 +213,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          ref: refs/tags/${{ needs.config.outputs.tag }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
@@ -201,7 +264,7 @@ jobs:
         if: runner.os == 'Windows' && needs.config.outputs.installer-id != ''
         shell: pwsh
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.config.outputs.tag }}
           ARCHIVE: ${{ steps.package.outputs.archive }}
           ICON: ${{ needs.config.outputs.icon-ico }}
           INSTALLER_ID: ${{ needs.config.outputs.installer-id }}
@@ -455,7 +518,7 @@ jobs:
   flatpak:
     name: Flatpak ${{ matrix.arch }}
     needs: config
-    if: needs.config.outputs.flatpak-manifest != ''
+    if: ${{ !inputs.macos-only && needs.config.outputs.flatpak-manifest != '' }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -540,7 +603,7 @@ jobs:
     name: Publish release
     needs: [config, build, flatpak]
     # The Flatpak job is skipped for an app without one.
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') }}
+    if: ${{ !cancelled() && !inputs.macos-only && needs.build.result == 'success' && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -577,3 +640,52 @@ jobs:
           prerelease=""
           case "$TAG" in *-*) prerelease="--prerelease" ;; esac
           gh release create "$TAG" dist/* --verify-tag --notes-file notes.md --generate-notes --title "$NAME $TAG" $prerelease
+
+  # macos-only: the macOS builds that succeeded go into the release (one that failed is built again next time), and
+  # its SHA256SUMS is written again from every file's .sha256.
+  add-macos:
+    name: Add the macOS builds to ${{ needs.config.outputs.tag }}
+    needs: [config, build]
+    if: ${{ !cancelled() && inputs.macos-only && needs.config.outputs.targets != '[]' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*-apple-darwin
+          path: dist
+          merge-multiple: true
+        # Nothing to download when every macOS build failed: the next step says so.
+        continue-on-error: true
+      - name: Checksums
+        id: files
+        run: |
+          mkdir -p dist && cd dist
+          if ! ls ./*.sha256 >/dev/null 2>&1; then
+            echo "::warning::no macOS build succeeded; the next run tries again"
+            exit 0
+          fi
+          cat ./*.sha256 | sha256sum -c -
+          echo "any=true" >> "$GITHUB_OUTPUT"
+      - name: Malware scan (ClamAV) of every file and its contents
+        if: steps.files.outputs.any == 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq clamav
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --quiet
+          clamscan --recursive --infected --no-summary --scan-archive=yes dist/
+      - name: Add to the release
+        if: steps.files.outputs.any == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.config.outputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/* --clobber
+          # SHA256SUMS again, from every .sha256 the release now has.
+          mkdir sums
+          gh release download "$TAG" --pattern '*.sha256' --dir sums
+          cat sums/*.sha256 > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber
