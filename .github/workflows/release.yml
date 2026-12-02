@@ -1,0 +1,579 @@
+# Reusable release for a Rust app described by its build-tools.toml. On a version tag it builds the app for Linux,
+# macOS and Windows on x86_64 and aarch64 and attaches to a GitHub release, with SHA-256 checksums (each file's
+# .sha256, and SHA256SUMS) and signed build-provenance attestations:
+#
+#   <bin>-<target>.tar.gz (.zip on Windows)  holding <bin>-<target>/<bin> and the [app] docs (and icons/ on Linux)
+#   <bin>-<target>-setup.exe                 a per-user Windows installer, when [windows] installer-id is set
+#   <bin>-<arch>.flatpak                     a Flatpak bundle per Linux architecture, when [flatpak] manifest is set
+#
+# Every file is scanned for malware first, the Windows installer and the Flatpak are installed once on the runner as
+# a check, and the tag must match the version in Cargo.toml, a `## [x.y.z]` section of the changelog (the release
+# notes) and, for a Flatpak, a <release> in the metainfo. The app's workflow calls it (see README.md):
+#
+#   on:
+#     push:
+#       tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+#   jobs:
+#     release:
+#       uses: ChenezDigital/build-tools/.github/workflows/release.yml@v1
+#       permissions:
+#         contents: write
+#         id-token: write
+#         attestations: write
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: The app's build-tools.toml
+        type: string
+        default: build-tools.toml
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  config:
+    name: Read build-tools.toml and check the version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.read.outputs.name }}
+      bin: ${{ steps.read.outputs.bin }}
+      description: ${{ steps.read.outputs.description }}
+      docs: ${{ steps.read.outputs.docs }}
+      changelog: ${{ steps.read.outputs.changelog }}
+      icons: ${{ steps.read.outputs.icons }}
+      icon-ico: ${{ steps.read.outputs.icon-ico }}
+      linux-packages: ${{ steps.read.outputs.linux-packages }}
+      installer-id: ${{ steps.read.outputs.installer-id }}
+      publisher: ${{ steps.read.outputs.publisher }}
+      flatpak-manifest: ${{ steps.read.outputs.flatpak-manifest }}
+      flatpak-check: ${{ steps.read.outputs.flatpak-check }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        shell: python
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          import os, tomllib
+          with open(os.environ["CONFIG"], "rb") as f:
+              c = tomllib.load(f)
+          app, icons, windows, flatpak = c["app"], c.get("icons", {}), c.get("windows", {}), c.get("flatpak", {})
+          bin_name = app["bin"]
+          # Linux archives carry the icons as icons/<bin>-<size>.png and icons/<bin>.svg (install.sh's names).
+          pairs = [(icons["png"].format(size=size), f"{bin_name}-{size}.png") for size in icons.get("sizes", [])] if icons.get("png") else []
+          if icons.get("svg"):
+              pairs.append((icons["svg"], f"{bin_name}.svg"))
+          packages = ("pkg-config clang libclang-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev "
+                      "libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libgbm-dev libegl-dev")
+          out = {
+              "name": app["name"],
+              "bin": bin_name,
+              "description": app["description"],
+              "docs": " ".join(app.get("docs", ["README.md"])),
+              "changelog": app.get("changelog", "CHANGELOG.md"),
+              "icons": " ".join(f"{src}:{dest}" for src, dest in pairs),
+              "icon-ico": icons.get("ico", ""),
+              "linux-packages": c.get("ci", {}).get("linux-packages", packages),
+              "installer-id": windows.get("installer-id", ""),
+              "publisher": windows.get("publisher", f"{app['name']} contributors"),
+              "flatpak-manifest": flatpak.get("manifest", ""),
+              "flatpak-metainfo": flatpak.get("metainfo", ""),
+              "flatpak-check": flatpak.get("check", ""),
+          }
+          for key, value in out.items():
+              if "\n" in value:
+                  raise SystemExit(f"{key} must be one line")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for key, value in out.items():
+                  print(f"{key}={value}", file=f)
+                  print(f"{key}: {value}")
+      - name: Tag must match Cargo.toml, the changelog and the metainfo
+        env:
+          TAG: ${{ github.ref_name }}
+          CHANGELOG: ${{ steps.read.outputs.changelog }}
+          METAINFO: ${{ steps.read.outputs.flatpak-metainfo }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+          if ! grep -q "^## \[$version\]" "$CHANGELOG"; then
+            echo "::error::$CHANGELOG has no '## [$version]' section"
+            exit 1
+          fi
+          # What Flathub and the software centres show of the release.
+          if [ -n "$METAINFO" ] && ! grep -q "<release version=\"$version\"" "$METAINFO"; then
+            echo "::error::$METAINFO has no <release version=\"$version\">"
+            exit 1
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: config
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write # build-provenance attestation (Sigstore)
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # glibc, not musl: a GUI app loads the system's display libraries at run time.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-26 }
+          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    env:
+      TARGET: ${{ matrix.target }}
+      NAME: ${{ needs.config.outputs.name }}
+      BIN: ${{ needs.config.outputs.bin }}
+      DOCS: ${{ needs.config.outputs.docs }}
+      LINUX_PACKAGES: ${{ needs.config.outputs.linux-packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: read -ra pkgs <<< "$LINUX_PACKAGES" && sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
+      - name: Test
+        run: cargo test --locked --target "$TARGET"
+      - name: Build
+        run: cargo build --release --locked -p "$BIN" --target "$TARGET"
+      - name: Package
+        id: package
+        env:
+          ICONS: ${{ needs.config.outputs.icons }}
+        run: |
+          exe="" ext=tar.gz
+          case "$TARGET" in *-windows-*) exe=.exe ext=zip ;; esac
+          bin="target/$TARGET/release/$BIN$exe"
+          "$bin" --version
+          name="$BIN-$TARGET"
+          mkdir -p "dist/$name"
+          read -ra docs <<< "$DOCS"
+          cp "$bin" "${docs[@]}" "dist/$name/"
+          # Linux has no icon inside the program: install.sh puts these in the icon theme for the menu entry.
+          case "$TARGET" in *-linux-*)
+            if [ -n "$ICONS" ]; then
+              mkdir -p "dist/$name/icons"
+              for pair in $ICONS; do cp "${pair%%:*}" "dist/$name/icons/${pair#*:}"; done
+            fi
+          esac
+          if [ "$ext" = zip ]; then
+            # Windows' own bsdtar writes a standard zip that Expand-Archive and tar.exe both read.
+            systar="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/tar.exe"
+            (cd dist && "$systar" -a -cf "$name.zip" "$name")
+          else
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          echo "archive=$name.$ext" >> "$GITHUB_OUTPUT"
+          echo "files=$name.$ext" >> "$GITHUB_OUTPUT"
+      # Inno Setup 6 is on some runner images; installed from Chocolatey where it isn't. The installer is made of the
+      # folder the .zip holds (the program and the docs) and installs what install.ps1 does, where it does: for the
+      # current user, with no administrator rights, in %LOCALAPPDATA%\Programs\<Name>, with a Start Menu shortcut and
+      # (a task, on by default) that folder on the user PATH. A copy there is one the app's own updater can replace.
+      # The uninstaller removes the program, the shortcuts and the PATH entry; the app's settings stay.
+      - name: Make the installer
+        id: installer
+        if: runner.os == 'Windows' && needs.config.outputs.installer-id != ''
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          ICON: ${{ needs.config.outputs.icon-ico }}
+          INSTALLER_ID: ${{ needs.config.outputs.installer-id }}
+          PUBLISHER: ${{ needs.config.outputs.publisher }}
+          DESCRIPTION: ${{ needs.config.outputs.description }}
+          REPO: ${{ github.repository }}
+        run: |
+          $iscc = @((Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source, "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+            Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Installing Inno Setup failed ($LASTEXITCODE)" }
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          $iss = Join-Path $env:RUNNER_TEMP 'app.iss'
+          $script = @'
+          #ifndef AppVersion
+            #error Pass /DAppVersion=<version>
+          #endif
+          #ifndef Arch
+            #define Arch "x64compatible"
+          #endif
+          #ifndef Source
+            #error Pass /DSource=<the folder holding the program>
+          #endif
+          #ifndef OutputDir
+            #define OutputDir "."
+          #endif
+          #ifndef OutputName
+            #define OutputName "setup"
+          #endif
+          ; The file version is four numbers: a pre-release's suffix (0.2.0-rc.1) is left out of it.
+          #define NumericVersion Copy(AppVersion, 1, Pos("-", AppVersion + "-") - 1)
+
+          [Setup]
+          ; Fixed for good: Windows knows the installed app by it, so a newer installer updates it in place.
+          AppId={{@INSTALLER_ID@}
+          AppName=@NAME@
+          AppVersion={#AppVersion}
+          AppVerName=@NAME@ {#AppVersion}
+          AppPublisher=@PUBLISHER@
+          AppPublisherURL=https://github.com/@REPO@
+          AppSupportURL=https://github.com/@REPO@/issues
+          AppUpdatesURL=https://github.com/@REPO@/releases
+          VersionInfoVersion={#NumericVersion}
+          VersionInfoProductName=@NAME@
+          VersionInfoDescription=@NAME@ setup
+          ; For the current user only: no administrator prompt, and a folder the updater can write to.
+          PrivilegesRequired=lowest
+          DefaultDirName={autopf}\@NAME@
+          DisableProgramGroupPage=yes
+          DisableDirPage=auto
+          ArchitecturesAllowed={#Arch}
+          ArchitecturesInstallIn64BitMode={#Arch}
+          ; A running copy is asked to close before its files are replaced or removed.
+          CloseApplications=yes
+          RestartApplications=no
+          ChangesEnvironment=yes
+          #ifdef Icon
+          SetupIconFile={#Icon}
+          #endif
+          UninstallDisplayIcon={app}\@BIN@.exe
+          UninstallDisplayName=@NAME@
+          #ifdef License
+          LicenseFile={#Source}\{#License}
+          #endif
+          WizardStyle=modern
+          Compression=lzma2/max
+          SolidCompression=yes
+          OutputDir={#OutputDir}
+          OutputBaseFilename={#OutputName}
+
+          [Languages]
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+
+          [Tasks]
+          Name: "path"; Description: "Add @NAME@ to PATH, to run it from a terminal"
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+          [Files]
+          Source: "{#Source}\@BIN@.exe"; DestDir: "{app}"; Flags: ignoreversion
+          @DOC_FILES@
+
+          [InstallDelete]
+          ; What an update left behind (the updater renames the running program before putting the new one in place).
+          Type: files; Name: "{app}\@BIN@.exe.old"
+
+          [UninstallDelete]
+          Type: files; Name: "{app}\@BIN@.exe.old"
+
+          [Icons]
+          ; The same shortcut install.ps1 makes, so installing one way after the other leaves one entry.
+          Name: "{autoprograms}\@NAME@"; Filename: "{app}\@BIN@.exe"; WorkingDir: "{app}"; Comment: "@DESCRIPTION@"
+          Name: "{autodesktop}\@NAME@"; Filename: "{app}\@BIN@.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\@BIN@.exe"; Description: "{cm:LaunchProgram,@NAME@}"; Flags: nowait postinstall skipifsilent
+
+          [Code]
+          const
+            EnvKey = 'Environment';
+
+          { Whether the user PATH holds Dir, as one of its entries (case and a trailing backslash ignored). }
+          function PathHas(Dir: string): Boolean;
+          var
+            Path: string;
+          begin
+            if not RegQueryStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Path) then
+              Path := '';
+            Result := Pos(';' + Uppercase(RemoveBackslashUnlessRoot(Dir)) + ';', ';' + Uppercase(Path) + ';') > 0;
+          end;
+
+          procedure AddToPath(Dir: string);
+          var
+            Path: string;
+          begin
+            if PathHas(Dir) then
+              exit;
+            if not RegQueryStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Path) then
+              Path := '';
+            if (Path <> '') and (Copy(Path, Length(Path), 1) <> ';') then
+              Path := Path + ';';
+            RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Path + RemoveBackslashUnlessRoot(Dir));
+          end;
+
+          { Takes Dir out of the user PATH, the other entries as they were. }
+          procedure RemoveFromPath(Dir: string);
+          var
+            Path, Entry, Kept, Wanted: string;
+            At: Integer;
+          begin
+            if not RegQueryStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Path) then
+              exit;
+            Wanted := Uppercase(RemoveBackslashUnlessRoot(Dir));
+            Kept := '';
+            Path := Path + ';';
+            while Path <> '' do
+            begin
+              At := Pos(';', Path);
+              Entry := Copy(Path, 1, At - 1);
+              Delete(Path, 1, At);
+              if (Entry <> '') and (Uppercase(RemoveBackslashUnlessRoot(Entry)) <> Wanted) then
+              begin
+                if Kept <> '' then
+                  Kept := Kept + ';';
+                Kept := Kept + Entry;
+              end;
+            end;
+            RegWriteExpandStringValue(HKEY_CURRENT_USER, EnvKey, 'Path', Kept);
+          end;
+
+          procedure CurStepChanged(CurStep: TSetupStep);
+          begin
+            if (CurStep = ssPostInstall) and WizardIsTaskSelected('path') then
+              AddToPath(ExpandConstant('{app}'));
+          end;
+
+          procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+          begin
+            if CurUninstallStep = usPostUninstall then
+              RemoveFromPath(ExpandConstant('{app}'));
+          end;
+          '@
+          $docs = $env:DOCS -split ' ' | Where-Object { $_ }
+          $docLines = ($docs | ForEach-Object { "Source: `"{#Source}\$_`"; DestDir: `"{app}`"; Flags: ignoreversion" }) -join "`r`n"
+          $values = @{
+            '@INSTALLER_ID@' = $env:INSTALLER_ID.Trim('{', '}'); '@NAME@' = $env:NAME; '@BIN@' = $env:BIN
+            '@PUBLISHER@' = $env:PUBLISHER; '@REPO@' = $env:REPO; '@DESCRIPTION@' = $env:DESCRIPTION; '@DOC_FILES@' = $docLines
+          }
+          foreach ($key in $values.Keys) { $script = $script.Replace($key, $values[$key]) }
+          Set-Content -LiteralPath $iss -Encoding utf8 -Value $script
+          $arch = if ($env:TARGET -like 'aarch64-*') { 'arm64' } else { 'x64compatible' }
+          $name = "$env:BIN-$env:TARGET-setup"
+          $defines = @("/DAppVersion=$($env:TAG.TrimStart('v'))", "/DArch=$arch", "/DSource=$((Resolve-Path "dist/$env:BIN-$env:TARGET").Path)",
+            "/DOutputDir=$((Resolve-Path dist).Path)", "/DOutputName=$name")
+          if ($env:ICON) { $defines += "/DIcon=$((Resolve-Path $env:ICON).Path)" }
+          # The first licence among the docs is the one the installer shows.
+          $license = $docs | Where-Object { $_ -like 'LICENSE*' } | Select-Object -First 1
+          if ($license) { $defines += "/DLicense=$license" }
+          & $iscc /Qp @defines $iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC exited with $LASTEXITCODE" }
+          "setup=$name.exe" >> $env:GITHUB_OUTPUT
+          "files=$env:ARCHIVE $name.exe" >> $env:GITHUB_OUTPUT
+      # Installed silently, as a user would with the defaults: the files, the shortcut and the PATH entry are there and
+      # the installed program runs; then it uninstalls and leaves none of them behind.
+      - name: Check the installer
+        if: steps.installer.outputs.setup != ''
+        shell: pwsh
+        env:
+          SETUP: ${{ steps.installer.outputs.setup }}
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA "Programs\$env:NAME"
+          $exe = Join-Path $dir "$env:BIN.exe"
+          $log = Join-Path $env:RUNNER_TEMP 'setup.log'
+          $p = Start-Process "dist\$env:SETUP" -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`""
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 50; throw "Setup exited with $($p.ExitCode)" }
+          foreach ($file in @("$env:BIN.exe", 'unins000.exe') + ($env:DOCS -split ' ' | Where-Object { $_ })) {
+            if (-not (Test-Path (Join-Path $dir $file))) { throw "$file was not installed" }
+          }
+          $link = Join-Path ([Environment]::GetFolderPath('Programs')) "$env:NAME.lnk"
+          if (-not (Test-Path $link)) { throw "No Start Menu shortcut at $link" }
+          $onPath = { ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains $dir }
+          if (-not (& $onPath)) { throw "$dir was not added to the user PATH" }
+          # A windowed program: through a pipe, so its version line comes back.
+          $version = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw "The installed $env:BIN.exe did not run ($LASTEXITCODE)" }
+          Write-Host "installed: $version"
+          $p = Start-Process (Join-Path $dir 'unins000.exe') -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if ($p.ExitCode -ne 0) { throw "The uninstaller exited with $($p.ExitCode)" }
+          # The uninstaller finishes from a copy of itself: give it a moment.
+          for ($i = 0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep 1 }
+          if (Test-Path $exe) { throw "$env:BIN.exe is still there after uninstalling" }
+          if (Test-Path $link) { throw 'The Start Menu shortcut is still there after uninstalling' }
+          if (& $onPath) { throw "$dir is still on the user PATH after uninstalling" }
+      - name: Checksum
+        working-directory: dist
+        env:
+          FILES: ${{ steps.installer.outputs.files || steps.package.outputs.files }}
+        run: |
+          for file in $FILES; do
+            if command -v sha256sum >/dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi > "$file.sha256"
+            cat "$file.sha256"
+          done
+      - id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          # The installer too, on Windows (elsewhere the pattern finds nothing).
+          subject-path: |
+            dist/${{ steps.package.outputs.archive }}
+            dist/*-setup.exe
+      - name: Keep the signed attestation bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          FILES: ${{ steps.installer.outputs.files || steps.package.outputs.files }}
+        run: for file in $FILES; do cp "$BUNDLE" "dist/$file.sigstore.json"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/${{ steps.package.outputs.archive }}
+            dist/${{ steps.package.outputs.archive }}.sha256
+            dist/${{ steps.package.outputs.archive }}.sigstore.json
+            dist/*-setup.exe
+            dist/*-setup.exe.sha256
+            dist/*-setup.exe.sigstore.json
+          if-no-files-found: error
+
+  # A Flatpak bundle for each Linux architecture, built from the app's manifest (the one Flathub's build uses, so
+  # without network access: the crates from cargo-sources.json beside it): <bin>-<arch>.flatpak, installed with
+  # `flatpak install --user <bin>-<arch>.flatpak` (the runtime comes from Flathub).
+  flatpak:
+    name: Flatpak ${{ matrix.arch }}
+    needs: config
+    if: needs.config.outputs.flatpak-manifest != ''
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write # build-provenance attestation (Sigstore)
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    env:
+      BIN: ${{ needs.config.outputs.bin }}
+      MANIFEST: ${{ needs.config.outputs.flatpak-manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Install flatpak-builder and the SDK
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq flatpak flatpak-builder
+          # Ubuntu 24.04 keeps unprivileged user namespaces from programs without an AppArmor profile; the sandbox
+          # (bubblewrap) that builds and runs the app needs them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          runtime=$(sed -n "s/^runtime-version: '\(.*\)'/\1/p" "$MANIFEST")
+          extensions=$(sed -n 's/^ *- \(org\.freedesktop\.Sdk\.Extension\.[A-Za-z0-9_.-]*\)$/\1/p' "$MANIFEST")
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          refs=("org.freedesktop.Platform//$runtime" "org.freedesktop.Sdk//$runtime")
+          for extension in $extensions; do refs+=("$extension//$runtime"); done
+          flatpak install --user --noninteractive flathub "${refs[@]}"
+      - name: Build
+        run: |
+          echo "APP_ID=$(basename "$MANIFEST" .yml)" >> "$GITHUB_ENV"
+          cd "$(dirname "$MANIFEST")"
+          flatpak-builder --user --force-clean --repo="$RUNNER_TEMP/repo" "$RUNNER_TEMP/build" "$(basename "$MANIFEST")"
+      - name: Bundle
+        id: bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          file="$BIN-$ARCH.flatpak"
+          mkdir -p dist
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo "$RUNNER_TEMP/repo" "dist/$file" "$APP_ID"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+      # Installed as a user would, and run inside its sandbox.
+      - name: Check the bundle
+        env:
+          FILE: ${{ steps.bundle.outputs.file }}
+          CHECK: ${{ needs.config.outputs.flatpak-check }}
+        run: |
+          # The sandbox's runtime folder; a runner has no login session to give one.
+          if [ -z "${XDG_RUNTIME_DIR:-}" ]; then XDG_RUNTIME_DIR=$(mktemp -d) && export XDG_RUNTIME_DIR; fi
+          flatpak install --user --noninteractive "dist/$FILE"
+          flatpak run "$APP_ID" --version
+          if [ -n "$CHECK" ]; then flatpak run --command=sh "$APP_ID" -c "$CHECK"; fi
+          flatpak uninstall --user --noninteractive "$APP_ID"
+      - name: Checksum
+        working-directory: dist
+        env:
+          FILE: ${{ steps.bundle.outputs.file }}
+        run: sha256sum "$FILE" > "$FILE.sha256" && cat "$FILE.sha256"
+      - id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ steps.bundle.outputs.file }}
+      - name: Keep the signed attestation bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          FILE: ${{ steps.bundle.outputs.file }}
+        run: cp "$BUNDLE" "dist/$FILE.sigstore.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-flatpak-${{ matrix.arch }}
+          path: |
+            dist/${{ steps.bundle.outputs.file }}
+            dist/${{ steps.bundle.outputs.file }}.sha256
+            dist/${{ steps.bundle.outputs.file }}.sigstore.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [config, build, flatpak]
+    # The Flatpak job is skipped for an app without one.
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.flatpak.result == 'success' || needs.flatpak.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          cat ./*.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Malware scan (ClamAV) of every file and its contents
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq clamav
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --quiet
+          clamscan --recursive --infected --no-summary --scan-archive=yes dist/
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          NAME: ${{ needs.config.outputs.name }}
+          CHANGELOG: ${{ needs.config.outputs.changelog }}
+        run: |
+          # The changelog section for this version, followed by GitHub's generated list of pull requests.
+          awk -v h="## [${TAG#v}]" 'index($0, h) == 1 {on = 1; next} on && /^## \[/ {exit} on' "$CHANGELOG" > notes.md
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --verify-tag --notes-file notes.md --generate-notes --title "$NAME $TAG" $prerelease

@@ -1,0 +1,51 @@
+# Checks this repository's own files: the workflows (actionlint, with shellcheck on their scripts), the install
+# script templates rendered for a sample app (shellcheck) and the Python scripts.
+#
+# Disabled until the repository variable BUILD_TOOLS_WORKFLOWS is set to "enabled"
+# (Settings › Secrets and variables › Actions › Variables).
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    if: vars.BUILD_TOOLS_WORKFLOWS == 'enabled'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -color
+      - name: Python scripts compile
+        run: python3 -m py_compile scripts/*.py
+      - name: Install scripts render and pass shellcheck
+        run: |
+          app="$RUNNER_TEMP/example"
+          mkdir -p "$app"
+          cat > "$app/build-tools.toml" <<'TOML'
+          [app]
+          name = "Example"
+          bin = "example"
+          repo = "Owner/example"
+          description = "An example app"
+          [install]
+          note = "Done"
+          TOML
+          python3 scripts/render-install.py --app "$app"
+          shellcheck --shell=sh "$app/install.sh"

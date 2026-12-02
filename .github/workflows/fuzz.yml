@@ -1,0 +1,101 @@
+# Reusable fuzzing for a Rust app: runs each cargo-fuzz (libFuzzer) target that [fuzz] in build-tools.toml names,
+# for a minute on every change and ten minutes on the weekly schedule, and keeps the inputs of any crash as an
+# artifact. The app's workflow calls it (see README.md):
+#
+#   jobs:
+#     fuzz:
+#       uses: ChenezDigital/build-tools/.github/workflows/fuzz.yml@v1
+#       permissions:
+#         contents: read
+name: Fuzz
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: The app's build-tools.toml
+        type: string
+        default: build-tools.toml
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_FUZZ_VERSION: 0.13.2
+
+jobs:
+  config:
+    name: Read build-tools.toml
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      dir: ${{ steps.read.outputs.dir }}
+      targets: ${{ steps.read.outputs.targets }}
+      seconds: ${{ steps.read.outputs.seconds }}
+      linux-packages: ${{ steps.read.outputs.linux-packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        shell: python
+        env:
+          CONFIG: ${{ inputs.config }}
+          SCHEDULED: ${{ github.event_name == 'schedule' }}
+        run: |
+          import json, os, tomllib
+          with open(os.environ["CONFIG"], "rb") as f:
+              fuzz = tomllib.load(f).get("fuzz", {})
+          targets = fuzz.get("targets", [])
+          if not targets:
+              raise SystemExit("build-tools.toml has no [fuzz] targets")
+          scheduled = os.environ["SCHEDULED"] == "true"
+          out = {
+              "dir": fuzz.get("dir", "fuzz"),
+              "targets": json.dumps(targets),
+              "seconds": str(fuzz.get("scheduled-seconds", 600) if scheduled else fuzz.get("seconds", 60)),
+              "linux-packages": fuzz.get("linux-packages", ""),
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for key, value in out.items():
+                  print(f"{key}={value}", file=f)
+
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    needs: config
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.config.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+      - name: Install build dependencies
+        if: needs.config.outputs.linux-packages != ''
+        env:
+          LINUX_PACKAGES: ${{ needs.config.outputs.linux-packages }}
+        run: read -ra pkgs <<< "$LINUX_PACKAGES" && sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      - name: Run
+        working-directory: ${{ needs.config.outputs.dir }}
+        env:
+          TARGET: ${{ matrix.target }}
+          SECONDS_TO_RUN: ${{ needs.config.outputs.seconds }}
+        run: cargo +nightly fuzz run -O "$TARGET" -- -max_total_time="$SECONDS_TO_RUN"
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: ${{ needs.config.outputs.dir }}/artifacts/
+          if-no-files-found: ignore

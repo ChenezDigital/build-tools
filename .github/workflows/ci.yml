@@ -1,0 +1,295 @@
+# Reusable CI for a Rust app described by its build-tools.toml: Clippy, tests on Linux, macOS and Windows (x86_64
+# and aarch64), the minimum Rust version, and the app's install.sh and install.ps1 run against a locally served build.
+# The app's workflow calls it (see README.md):
+#
+#   jobs:
+#     ci:
+#       uses: ChenezDigital/build-tools/.github/workflows/ci.yml@v1
+#       permissions:
+#         contents: read
+name: CI
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: The app's build-tools.toml
+        type: string
+        default: build-tools.toml
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  config:
+    name: Read build-tools.toml
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.read.outputs.name }}
+      bin: ${{ steps.read.outputs.bin }}
+      env-prefix: ${{ steps.read.outputs.env-prefix }}
+      docs: ${{ steps.read.outputs.docs }}
+      msrv: ${{ steps.read.outputs.msrv }}
+      linux-packages: ${{ steps.read.outputs.linux-packages }}
+      install-scripts: ${{ steps.read.outputs.install-scripts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: read
+        shell: python
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          import os, tomllib
+          with open(os.environ["CONFIG"], "rb") as f:
+              c = tomllib.load(f)
+          app, rust, ci = c["app"], c.get("rust", {}), c.get("ci", {})
+          # What eframe, the PipeWire screen capture (bindgen) and XCB link against on Linux.
+          packages = ("pkg-config clang libclang-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev "
+                      "libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libgbm-dev libegl-dev")
+          out = {
+              "name": app["name"],
+              "bin": app["bin"],
+              "env-prefix": app.get("env-prefix", app["bin"].upper().replace("-", "_")),
+              "docs": " ".join(app.get("docs", ["README.md"])),
+              "msrv": rust.get("msrv", ""),
+              "linux-packages": ci.get("linux-packages", packages),
+              "install-scripts": str(os.path.isfile("install.sh") and os.path.isfile("install.ps1")).lower(),
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for key, value in out.items():
+                  print(f"{key}={value}", file=f)
+                  print(f"{key}: {value}")
+
+  lint:
+    name: Clippy
+    needs: config
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      LINUX_PACKAGES: ${{ needs.config.outputs.linux-packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux libraries
+        run: read -ra pkgs <<< "$LINUX_PACKAGES" && sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.name }})
+    needs: config
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: macos-aarch64, os: macos-26 }
+          - { name: macos-x86_64, os: macos-15-intel }
+          - { name: windows-x86_64, os: windows-2025 }
+          - { name: windows-aarch64, os: windows-11-arm }
+    env:
+      BIN: ${{ needs.config.outputs.bin }}
+      LINUX_PACKAGES: ${{ needs.config.outputs.linux-packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: read -ra pkgs <<< "$LINUX_PACKAGES" && sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
+      - run: cargo test --locked
+      - name: Smoke test
+        run: cargo run --locked -q -p "$BIN" -- --version
+
+  msrv:
+    name: MSRV (${{ needs.config.outputs.msrv }})
+    needs: config
+    if: needs.config.outputs.msrv != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      LINUX_PACKAGES: ${{ needs.config.outputs.linux-packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ needs.config.outputs.msrv }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux libraries
+        run: read -ra pkgs <<< "$LINUX_PACKAGES" && sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
+      - run: cargo check --locked --all-targets
+
+  install-script:
+    name: install.sh lint
+    needs: config
+    if: needs.config.outputs.install-scripts == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck --shell=sh install.sh
+
+  # The release archive install.sh downloads, made the way release.yml makes it from a debug build and served on
+  # localhost (the script's <PREFIX>_BASE_URL), then installed twice, and refused with a wrong checksum.
+  install-sh:
+    name: install.sh (${{ matrix.name }})
+    needs: config
+    if: needs.config.outputs.install-scripts == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { name: macos-aarch64, os: macos-26, target: aarch64-apple-darwin }
+    env:
+      TARGET: ${{ matrix.target }}
+      BIN: ${{ needs.config.outputs.bin }}
+      DOCS: ${{ needs.config.outputs.docs }}
+      ENV_PREFIX: ${{ needs.config.outputs.env-prefix }}
+      LINUX_PACKAGES: ${{ needs.config.outputs.linux-packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: read -ra pkgs <<< "$LINUX_PACKAGES" && sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
+      - run: cargo build --locked -p "$BIN"
+      - name: Package a release archive like release.yml and serve it on localhost
+        run: |
+          name="$BIN-$TARGET"
+          mkdir -p "dist/$name"
+          read -ra docs <<< "$DOCS"
+          cp "target/debug/$BIN" "${docs[@]}" "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256")
+          (cd dist && nohup python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 2
+          {
+            echo "${ENV_PREFIX}_BASE_URL=http://127.0.0.1:8765"
+            echo "${ENV_PREFIX}_INSTALL_DIR=$RUNNER_TEMP/app-bin"
+            echo "XDG_DATA_HOME=$RUNNER_TEMP/share"
+          } >> "$GITHUB_ENV"
+      - name: Install, then again over the existing install
+        run: |
+          dir="$RUNNER_TEMP/app-bin"
+          sh install.sh
+          sh install.sh
+          "$dir/$BIN" --version
+          if [ "$(ls -A "$dir")" != "$BIN" ]; then echo "::error::unexpected files: $(ls -A "$dir")"; exit 1; fi
+          if [ "$RUNNER_OS" = Linux ]; then grep -q '^Exec=' "$XDG_DATA_HOME/applications/$BIN.desktop"; fi
+      - name: Tampered archive is rejected
+        run: |
+          printf '%064d  %s-%s.tar.gz\n' 0 "$BIN" "$TARGET" > "dist/$BIN-$TARGET.tar.gz.sha256"
+          export "${ENV_PREFIX}_INSTALL_DIR=$RUNNER_TEMP/bad"
+          if sh install.sh; then echo "::error::install.sh accepted a bad checksum"; exit 1; fi
+          test ! -e "$RUNNER_TEMP/bad/$BIN"
+
+  install-ps1:
+    name: install.ps1 (PowerShell ${{ matrix.ps }})
+    needs: config
+    if: needs.config.outputs.install-scripts == 'true'
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { ps: "5.1", shell: powershell }
+          - { ps: "7", shell: pwsh }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      NAME: ${{ needs.config.outputs.name }}
+      BIN: ${{ needs.config.outputs.bin }}
+      DOCS: ${{ needs.config.outputs.docs }}
+      ENV_PREFIX: ${{ needs.config.outputs.env-prefix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked -p $env:BIN
+      - name: Package a release archive like release.yml and serve it on localhost
+        shell: pwsh
+        run: |
+          $name = "$env:BIN-$env:TARGET"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item "target/debug/$env:BIN.exe" "dist/$name/"
+          foreach ($doc in ($env:DOCS -split ' ')) { Copy-Item $doc "dist/$name/" }
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f "dist/$name.zip" -C dist $name
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/$name.zip").Hash.ToLowerInvariant()
+          Set-Content -NoNewline -Encoding ascii "dist/$name.zip.sha256" "$hash *$name.zip`n"
+          Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'dist'
+          Start-Sleep -Seconds 2
+          "$($env:ENV_PREFIX)_BASE_URL=http://127.0.0.1:8765" >> $env:GITHUB_ENV
+          "$($env:ENV_PREFIX)_INSTALL_DIR=$env:GITHUB_WORKSPACE\app-bin" >> $env:GITHUB_ENV
+      - name: Install with irm | iex, then again over the existing install
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          $dir = Join-Path $env:GITHUB_WORKSPACE 'app-bin'
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          $exe = (Get-Command $env:BIN -ErrorAction Stop).Source
+          if ($exe -ne (Join-Path $dir "$env:BIN.exe")) { throw "$env:BIN resolved to $exe" }
+          if (Test-Path (Join-Path $dir "$env:BIN.exe.old")) { throw "$env:BIN.exe.old left behind" }
+          $version = (& $exe --version | Out-String).Trim()
+          if ($version -notlike "$env:BIN *") { throw "$env:BIN --version printed: $version" }
+          $link = Join-Path ([Environment]::GetFolderPath('Programs')) "$env:NAME.lnk"
+          if (-not (Test-Path $link)) { throw 'no Start Menu shortcut' }
+      - name: Tampered archive is rejected
+        run: |
+          $sum = "dist/$env:BIN-$env:TARGET.zip.sha256"
+          Set-Content -NoNewline -Encoding ascii $sum ('0' * 64 + " *$env:BIN-$env:TARGET.zip`n")
+          $failed = $false
+          try { Get-Content -Raw install.ps1 | Invoke-Expression } catch { $failed = $_.Exception.Message -like '*checksum mismatch*' }
+          if (-not $failed) { throw 'install.ps1 accepted a bad checksum' }
