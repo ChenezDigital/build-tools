@@ -112,10 +112,14 @@ jobs:
               pairs.append((icons["svg"], f"{bin_name}.svg"))
           packages = ("pkg-config clang libclang-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev "
                       "libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libgbm-dev libegl-dev")
-          # glibc, not musl: a GUI app loads the system's display libraries at run time.
+          # [linux] libc: glibc by default, as a GUI app loads the system's display libraries at run time; musl for a
+          # static program that runs on any distribution. install.sh asks for the same one.
+          libc = c.get("linux", {}).get("libc", "gnu")
+          if libc not in ("gnu", "musl"):
+              raise SystemExit(f'[linux] libc must be "gnu" or "musl", not {libc!r}')
           other = [
-              {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-24.04"},
-              {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm"},
+              {"target": f"x86_64-unknown-linux-{libc}", "os": "ubuntu-24.04"},
+              {"target": f"aarch64-unknown-linux-{libc}", "os": "ubuntu-24.04-arm"},
               {"target": "x86_64-pc-windows-msvc", "os": "windows-2025"},
               {"target": "aarch64-pc-windows-msvc", "os": "windows-11-arm"},
           ]
@@ -221,6 +225,9 @@ jobs:
       - name: Install Linux libraries
         if: runner.os == 'Linux'
         run: read -ra pkgs <<< "$LINUX_PACKAGES" && sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
+      - name: Install musl tools
+        if: contains(matrix.target, '-musl')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
       - name: Test
         run: cargo test --locked --target "$TARGET"
       - name: Build

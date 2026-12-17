@@ -45,8 +45,10 @@ sizes = [16, 32, 48, 64, 128, 256, 512]
 svg = "assets/icon/example.svg"
 ico = "assets/icon/example.ico"        # the Windows installer's
 
-[linux]                                # optional: the application-menu entry install.sh writes
-generic-name = "Example Tool"
+[linux]                                # optional
+libc = "gnu"                           # the Linux builds: "gnu" (the default, for a GUI app) or "musl" (static)
+desktop-entry = true                   # install.sh adds icons and an application-menu entry; false for a CLI
+generic-name = "Example Tool"          # the menu entry's
 categories = "Utility;"
 fallback-icon = "application-x-executable"
 

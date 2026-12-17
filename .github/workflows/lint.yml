@@ -49,3 +49,11 @@ jobs:
           TOML
           python3 scripts/render-install.py --app "$app"
           shellcheck --shell=sh "$app/install.sh"
+          grep -q 'unknown-linux-gnu' "$app/install.sh"
+          grep -q 'desktop_entry' "$app/install.sh"
+          # A static command-line program: the musl build, and no menu entry.
+          printf '[linux]\nlibc = "musl"\ndesktop-entry = false\n' >> "$app/build-tools.toml"
+          python3 scripts/render-install.py --app "$app"
+          shellcheck --shell=sh "$app/install.sh"
+          grep -q 'unknown-linux-musl' "$app/install.sh"
+          if grep -qi 'desktop' "$app/install.sh"; then echo "::error::menu entry left in"; exit 1; fi

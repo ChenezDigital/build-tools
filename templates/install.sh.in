@@ -10,7 +10,9 @@
 #   @ENV@_INSTALL_DIR      where to put the program (default: ~/.local/bin)
 #   @ENV@_REPO             GitHub repository to download from (default: @REPO@)
 #   @ENV@_BASE_URL         download base URL; overrides @ENV@_REPO/@ENV@_VERSION (mirrors, testing)
+# @DESKTOP_ENTRY_BEGIN@
 #   @ENV@_NO_DESKTOP_ENTRY set to 1 to skip the application-menu entry on Linux
+# @DESKTOP_ENTRY_END@
 #
 # Installing again updates @NAME@ in place; @NAME@ also updates itself from the same releases.
 set -eu
@@ -32,8 +34,8 @@ detect_target() {
         *) die "unsupported CPU architecture: $arch (supported: x86_64, aarch64)" ;;
     esac
     case "$os" in
-        # glibc builds: a GUI program loads the system's display libraries.
-        Linux) echo "$arch-unknown-linux-gnu" ;;
+        # @LIBC_COMMENT@
+        Linux) echo "$arch-unknown-linux-@LIBC@" ;;
         Darwin)
             # A shell running under Rosetta reports x86_64 on Apple silicon; prefer the native build.
             if [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then
@@ -78,6 +80,7 @@ verify() {
     fi
 }
 
+# @DESKTOP_ENTRY_BEGIN@
 # @NAME@'s icon in the user's icon theme (freedesktop.org hicolor), from the archive's icons/ folder: one PNG per
 # size, and the SVG for any other. Prints the name the menu entry uses, or a stock icon when the archive has none.
 install_icons() {
@@ -124,6 +127,7 @@ EOF
     say "added @NAME@ to the application menu ($dir/@BIN@.desktop)"
 }
 
+# @DESKTOP_ENTRY_END@
 main() {
     target=$(detect_target)
     if [ -n "${@ENV@_BASE_URL:-}" ]; then
@@ -157,10 +161,12 @@ main() {
     fi
     say "installed $("$dest" --version) to $dest"
 
+# @DESKTOP_ENTRY_BEGIN@
     if [ "$(uname -s)" = Linux ] && [ "${@ENV@_NO_DESKTOP_ENTRY:-0}" = 0 ]; then
         desktop_entry "$dest" "$(install_icons "$tmp/@BIN@-$target")"
     fi
 
+# @DESKTOP_ENTRY_END@
     case ":$PATH:" in
         *":$INSTALL_DIR:"*) ;;
         *) say "note: $INSTALL_DIR is not on your PATH; to start @NAME@ from a terminal, add it in your shell profile:"
