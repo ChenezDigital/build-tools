@@ -125,7 +125,7 @@ jobs:
           ]
           macos = [
               {"target": "x86_64-apple-darwin", "os": "macos-15-intel"},
-              {"target": "aarch64-apple-darwin", "os": "macos-26"},
+              {"target": "aarch64-apple-darwin", "os": "macos-15"},
           ]
           when = c.get("release", {}).get("macos", "with-release")
           if when not in ("with-release", "nightly"):

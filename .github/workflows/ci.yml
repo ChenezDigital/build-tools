@@ -113,7 +113,7 @@ jobs:
         include:
           - { name: linux-x86_64, os: ubuntu-24.04 }
           - { name: linux-aarch64, os: ubuntu-24.04-arm }
-          - { name: macos-aarch64, os: macos-26 }
+          - { name: macos-aarch64, os: macos-15 }
           - { name: macos-x86_64, os: macos-15-intel }
           - { name: windows-x86_64, os: windows-2025 }
           - { name: windows-aarch64, os: windows-11-arm }
@@ -185,7 +185,7 @@ jobs:
       matrix:
         include:
           - { name: linux-x86_64, os: ubuntu-24.04, target: "${{ needs.config.outputs.linux-target }}" }
-          - { name: macos-aarch64, os: macos-26, target: aarch64-apple-darwin }
+          - { name: macos-aarch64, os: macos-15, target: aarch64-apple-darwin }
     env:
       TARGET: ${{ matrix.target }}
       BIN: ${{ needs.config.outputs.bin }}
