@@ -185,7 +185,9 @@ jobs:
       matrix:
         include:
           - { name: linux-x86_64, os: ubuntu-24.04, target: "${{ needs.config.outputs.linux-target }}" }
-          - { name: macos-aarch64, os: macos-15, target: aarch64-apple-darwin }
+          # Intel: the account gets one arm64 Mac at a time, which the macos-aarch64 tests take; a second arm64 job
+          # queued beside them is never given one and GitHub cancels it after 15 minutes.
+          - { name: macos-x86_64, os: macos-15-intel, target: x86_64-apple-darwin }
     env:
       TARGET: ${{ matrix.target }}
       BIN: ${{ needs.config.outputs.bin }}
