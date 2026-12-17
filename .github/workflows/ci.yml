@@ -41,6 +41,8 @@ jobs:
       msrv: ${{ steps.read.outputs.msrv }}
       linux-packages: ${{ steps.read.outputs.linux-packages }}
       install-scripts: ${{ steps.read.outputs.install-scripts }}
+      linux-target: ${{ steps.read.outputs.linux-target }}
+      desktop-entry: ${{ steps.read.outputs.desktop-entry }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,7 +55,10 @@ jobs:
           import os, tomllib
           with open(os.environ["CONFIG"], "rb") as f:
               c = tomllib.load(f)
-          app, rust, ci = c["app"], c.get("rust", {}), c.get("ci", {})
+          app, rust, ci, linux = c["app"], c.get("rust", {}), c.get("ci", {}), c.get("linux", {})
+          libc = linux.get("libc", "gnu")
+          if libc not in ("gnu", "musl"):
+              raise SystemExit(f'[linux] libc must be "gnu" or "musl", not {libc!r}')
           # What eframe, the PipeWire screen capture (bindgen) and XCB link against on Linux.
           packages = ("pkg-config clang libclang-dev libxkbcommon-dev libwayland-dev libxcb1-dev libxcb-randr0-dev "
                       "libxcb-shm0-dev libxcb-xfixes0-dev libpipewire-0.3-dev libgbm-dev libegl-dev")
@@ -65,6 +70,9 @@ jobs:
               "msrv": rust.get("msrv", ""),
               "linux-packages": ci.get("linux-packages", packages),
               "install-scripts": str(os.path.isfile("install.sh") and os.path.isfile("install.ps1")).lower(),
+              # The Linux build install.sh asks for, and whether it writes a menu entry ([linux] in build-tools.toml).
+              "linux-target": f"x86_64-unknown-linux-{libc}",
+              "desktop-entry": str(linux.get("desktop-entry", True)).lower(),
           }
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               for key, value in out.items():
@@ -176,7 +184,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { name: linux-x86_64, os: ubuntu-24.04, target: "${{ needs.config.outputs.linux-target }}" }
           - { name: macos-aarch64, os: macos-26, target: aarch64-apple-darwin }
     env:
       TARGET: ${{ matrix.target }}
@@ -184,6 +192,7 @@ jobs:
       DOCS: ${{ needs.config.outputs.docs }}
       ENV_PREFIX: ${{ needs.config.outputs.env-prefix }}
       LINUX_PACKAGES: ${{ needs.config.outputs.linux-packages }}
+      DESKTOP_ENTRY: ${{ needs.config.outputs.desktop-entry }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,17 +201,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux libraries
         if: runner.os == 'Linux'
         run: read -ra pkgs <<< "$LINUX_PACKAGES" && sudo apt-get update -qq && sudo apt-get install -y -qq "${pkgs[@]}"
-      - run: cargo build --locked -p "$BIN"
+      - name: Install musl tools
+        if: contains(matrix.target, '-musl')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+      - run: cargo build --locked -p "$BIN" --target "$TARGET"
       - name: Package a release archive like release.yml and serve it on localhost
         run: |
           name="$BIN-$TARGET"
           mkdir -p "dist/$name"
           read -ra docs <<< "$DOCS"
-          cp "target/debug/$BIN" "${docs[@]}" "dist/$name/"
+          cp "target/$TARGET/debug/$BIN" "${docs[@]}" "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256")
           (cd dist && nohup python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &)
@@ -219,7 +232,9 @@ jobs:
           sh install.sh
           "$dir/$BIN" --version
           if [ "$(ls -A "$dir")" != "$BIN" ]; then echo "::error::unexpected files: $(ls -A "$dir")"; exit 1; fi
-          if [ "$RUNNER_OS" = Linux ]; then grep -q '^Exec=' "$XDG_DATA_HOME/applications/$BIN.desktop"; fi
+          desktop="$XDG_DATA_HOME/applications/$BIN.desktop"
+          if [ "$RUNNER_OS" = Linux ] && [ "$DESKTOP_ENTRY" = true ]; then grep -q '^Exec=' "$desktop"; fi
+          if [ "$DESKTOP_ENTRY" = false ] && [ -e "$desktop" ]; then echo "::error::wrote $desktop"; exit 1; fi
       - name: Tampered archive is rejected
         run: |
           printf '%064d  %s-%s.tar.gz\n' 0 "$BIN" "$TARGET" > "dist/$BIN-$TARGET.tar.gz.sha256"

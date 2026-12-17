@@ -25,6 +25,8 @@ class App:
     generic_name: str = ""
     categories: str = "Utility;"
     fallback_icon: str = "application-x-executable"
+    libc: str = "gnu"
+    desktop_entry: bool = True
     note: str = ""
     note_windows: str = ""
     flatpak_manifest: str = ""
@@ -41,6 +43,12 @@ def load(root: Path) -> App:
         sys.exit(f"{path} not found: run this from the app's folder, or give --app")
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     app, icons, linux, install = data.get("app", {}), data.get("icons", {}), data.get("linux", {}), data.get("install", {})
+    libc = linux.get("libc", "gnu")
+    if libc not in ("gnu", "musl"):
+        sys.exit(f'{path}: [linux] libc must be "gnu" or "musl", not {libc!r}')
+    desktop_entry = linux.get("desktop-entry", True)
+    if not isinstance(desktop_entry, bool):
+        sys.exit(f"{path}: [linux] desktop-entry must be true or false")
     try:
         return App(
             root=root,
@@ -58,6 +66,8 @@ def load(root: Path) -> App:
             generic_name=linux.get("generic-name", app["name"]),
             categories=linux.get("categories", "Utility;"),
             fallback_icon=linux.get("fallback-icon", "application-x-executable"),
+            libc=libc,
+            desktop_entry=desktop_entry,
             note=install.get("note", ""),
             note_windows=install.get("note-windows", install.get("note", "")),
             flatpak_manifest=data.get("flatpak", {}).get("manifest", ""),

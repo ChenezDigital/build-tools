@@ -17,6 +17,15 @@ import _config
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 
+# Why install.sh picks that Linux build ([linux] libc).
+LIBC_COMMENT = {
+    "gnu": "glibc builds: a GUI program loads the system's display libraries.",
+    "musl": "static musl builds: one file runs on any distribution.",
+}
+# Lines between these two, the marker lines included, are left out when [linux] desktop-entry is false: a
+# command-line program gets no icons and no application-menu entry. The marker lines are always left out.
+DESKTOP_BEGIN, DESKTOP_END = "@DESKTOP_ENTRY_BEGIN@", "@DESKTOP_ENTRY_END@"
+
 
 def render(app: _config.App, template: str) -> str:
     sizes = app.icon_sizes or [16, 24, 32, 48, 64, 128, 256, 512]
@@ -34,12 +43,20 @@ def render(app: _config.App, template: str) -> str:
         "ICON_CHECK_SIZE": str(256 if 256 in sizes else max(sizes)),
         "NOTE": app.note,
         "NOTE_WINDOWS": app.note_windows,
+        "LIBC": app.libc,
+        "LIBC_COMMENT": LIBC_COMMENT[app.libc],
     }
     for key in ("NOTE", "DESCRIPTION", "NAME"):
         if '"' in values[key] or "'" in values[key] or "$" in values[key]:
             sys.exit(f"build-tools.toml: the {key.lower()} goes into shell strings; leave out quotes and $")
     lines = []
+    in_desktop = False
     for line in template.splitlines(keepends=True):
+        if DESKTOP_BEGIN in line or DESKTOP_END in line:
+            in_desktop = DESKTOP_BEGIN in line
+            continue
+        if in_desktop and not app.desktop_entry:
+            continue
         # A note left empty takes its line with it.
         if ("@NOTE@" in line and not app.note) or ("@NOTE_WINDOWS@" in line and not app.note_windows):
             continue
