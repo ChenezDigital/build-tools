@@ -11,6 +11,7 @@ its root. The workflows and the scripts all read it, so the app keeps only short
 | [`security.yml`](.github/workflows/security.yml) | cargo-deny, OSV-Scanner, gitleaks, a zizmor audit of the workflows, ClamAV, and dependency review on pull requests |
 | [`codeql.yml`](.github/workflows/codeql.yml) | CodeQL on the Rust code and the workflows |
 | [`fuzz.yml`](.github/workflows/fuzz.yml) | The app's cargo-fuzz targets: a minute each on every change, ten minutes weekly; a crash's inputs are kept as an artifact |
+| [`retry.yml`](.github/workflows/retry.yml) | Re-runs a CI run whose jobs failed only because GitHub never gave them a runner, as macOS arm64 jobs often are; any other failure is left alone |
 | [`scripts/render-install.py`](scripts/render-install.py) | Writes the app's `install.sh` (Linux, macOS) and `install.ps1` (Windows) from [`templates/`](templates) |
 | [`scripts/cargo-sources.py`](scripts/cargo-sources.py) | Writes `cargo-sources.json` for the app's Flatpak manifest, so it builds without network access, as Flathub builds |
 | [`scripts/render-packages.py`](scripts/render-packages.py) | Fills in the app's package templates (Flathub, AUR, winget, Homebrew, ...) from a published release |
@@ -158,6 +159,27 @@ jobs:
 
 Until then, macOS users of the install script or the updater find no file for that version. Render the packages
 (`render-packages.py`, which needs the macOS checksums for Homebrew) once the macOS builds are in.
+
+GitHub cancels a job no runner takes within about 15 minutes ("The job was not acquired by Runner of type hosted
+even after multiple attempts"), which turns CI red with nothing wrong in the code; the macOS arm64 runners are the
+usual cause. `retry.yml`, called when the CI run completes, re-runs the failed jobs if every one of them failed that
+way, up to `max-attempts` attempts in all (default 3). It needs `actions: write` and `checks: read`:
+
+```yaml
+# .github/workflows/retry.yml
+name: Retry
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] checks out nothing; only reads job annotations and re-runs jobs
+    workflows: [CI]
+    types: [completed]
+permissions: {}
+jobs:
+  retry:
+    uses: ChenezDigital/build-tools/.github/workflows/retry.yml@v1
+    permissions:
+      actions: write
+      checks: read
+```
 
 `@v1` follows the latest compatible version of this repository; a commit SHA pins one exactly.
 
